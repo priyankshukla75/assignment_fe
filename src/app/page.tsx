@@ -46,7 +46,11 @@ type Audit = {
   createdAt: string;
   completedAt: string | null;
   overallScore: number | null;
-  scoreBreakdown: Record<string, number> | null;
+  scoreBreakdown: {
+    categories: Record<string, number>;
+    deductions: Record<string, number>;
+    methodology: string;
+  } | null;
   performanceAnalysis: PerformanceAnalysis | null;
   project: { id: string; name: string; domain: string };
   pages: { id: string; url: string; statusCode: number | null; title: string | null }[];
@@ -935,7 +939,7 @@ export default function Home() {
             <p className="modal-copy">{auditDetail.project.domain} · {new Date(auditDetail.createdAt).toLocaleString()}</p>
             <div className="audit-summary"><span className={`audit-status status-${auditDetail.status.toLowerCase()}`}>{auditDetail.status.toLowerCase().replace("_", " ")}</span><span>{auditDetail.pages.length} page(s)</span><span>{auditDetail.issues.length} finding(s)</span><span>Score {auditDetail.overallScore ?? "pending"}</span></div>
             {auditDetail.error && <div className="notice-error audit-error">{auditDetail.error}</div>}
-            {auditDetail.scoreBreakdown && <div className="audit-score-breakdown">{Object.entries(auditDetail.scoreBreakdown).map(([category, score]) => <div key={category}><span>{category.replace(/([A-Z])/g, " $1").trim()}</span><strong>{score}</strong></div>)}</div>}
+            {auditDetail.scoreBreakdown && <div className="audit-score-breakdown">{Object.entries(auditDetail.scoreBreakdown.categories).map(([category, score]) => <div key={category}><span>{category.replace(/([A-Z])/g, " $1").trim()}</span><strong>{score}</strong></div>)}</div>}
             <section className="audit-history">
               <div className="lighthouse-history-heading"><strong>Run history</strong><span>{auditHistory.length} run(s)</span></div>
               {auditHistory.length === 0 ? <p className="empty-label">No saved runs yet.</p> : auditHistory.map((run) => <button className="audit-history-row" key={run.id} onClick={() => openAudit(run.id)}>
