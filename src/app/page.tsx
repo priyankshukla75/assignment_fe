@@ -4,7 +4,12 @@ import { FormEvent, useCallback, useEffect, useState } from "react";
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:5000/api";
 
-type User = { id: string; email: string };
+type User = {
+  id: string;
+  email: string;
+  role: "USER" | "ADMIN";
+  plan: "FREE" | "PRO" | "BUSINESS";
+};
 type Issue = {
   id: string;
   category: string;
@@ -41,16 +46,27 @@ type Audit = {
   createdAt: string;
   completedAt: string | null;
   overallScore: number | null;
+  scoreBreakdown: Record<string, number> | null;
   performanceAnalysis: PerformanceAnalysis | null;
   project: { id: string; name: string; domain: string };
   pages: { id: string; url: string; statusCode: number | null; title: string | null }[];
   issues: Issue[];
+};
+type AuditHistoryItem = {
+  id: string;
+  status: string;
+  overallScore: number | null;
+  createdAt: string;
+  _count: { issues: number; pages: number };
 };
 type Project = {
   id: string;
   name: string;
   domain: string;
   updatedAt: string;
+  scheduleEnabled: boolean;
+  auditIntervalMinutes: number;
+  nextScheduledAt: string | null;
   audits: {
     id: string;
     status: string;
@@ -59,6 +75,32 @@ type Project = {
     _count: { issues: number; pages: number };
   }[];
   _count: { audits: number };
+};
+type PlanName = "FREE" | "PRO" | "BUSINESS";
+type PlanLimits = {
+  name: string;
+  maxWebsites: number | null;
+  minimumIntervalMinutes: number;
+  aiSuggestions: boolean;
+  priority: number;
+};
+type BillingOverview = {
+  plan: PlanName;
+  subscriptionStatus: string;
+  subscriptionEndsAt: string | null;
+  limits: PlanLimits;
+  catalog: Record<PlanName, PlanLimits>;
+  billingProvider: string;
+};
+type AdminUser = {
+  id: string;
+  email: string;
+  role: "USER" | "ADMIN";
+  disabled: boolean;
+  plan: PlanName;
+  subscriptionStatus: string;
+  createdAt: string;
+  _count: { projects: number };
 };
 type LighthouseMetric = { value: number | null; displayValue: string | null };
 type LighthouseAudit = {
@@ -97,7 +139,7 @@ type LighthouseReport = {
 };
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(`${API_URL}${path}`, {
+  const send = () => fetch(`${API_URL}${path}`, {
     ...init,
     credentials: "include",
     headers: {
@@ -105,6 +147,21 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
       ...init?.headers,
     },
   });
+  let response = await send();
+  const authPublicPaths = [
+    "/auth/login",
+    "/auth/register",
+    "/auth/refresh",
+    "/auth/forgot-password",
+    "/auth/reset-password",
+  ];
+  if (response.status === 401 && !authPublicPaths.includes(path)) {
+    const refreshed = await fetch(`${API_URL}/auth/refresh`, {
+      method: "POST",
+      credentials: "include",
+    }).catch(() => null);
+    if (refreshed?.ok) response = await send();
+  }
   if (!response.ok) {
     const body = await response.json().catch(() => null);
     throw new Error(body?.message ?? `Request failed (${response.status})`);
@@ -140,6 +197,8 @@ function Icon({ name, size = 18 }: { name: string; size?: number }) {
 
 function AuthScreen({ onAuthenticated }: { onAuthenticated: (user: User) => void }) {
   const [registering, setRegistering] = useState(false);
+  const [requestingReset, setRequestingReset] = useState(false);
+  const [resetRequested, setResetRequested] = useState(false);
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
@@ -150,6 +209,14 @@ function AuthScreen({ onAuthenticated }: { onAuthenticated: (user: User) => void
     setBusy(true);
     setError("");
     try {
+      if (requestingReset) {
+        await request("/auth/forgot-password", {
+          method: "POST",
+          body: JSON.stringify({ email }),
+        });
+        setResetRequested(true);
+        return;
+      }
       const result = await request<{ user: User }>(`/auth/${registering ? "register" : "login"}`, {
         method: "POST",
         body: JSON.stringify({ email, password }),
@@ -167,23 +234,29 @@ function AuthScreen({ onAuthenticated }: { onAuthenticated: (user: User) => void
       <div className="auth-card">
         <Brand />
         <p className="eyebrow">YOUR SITE HEALTH, AT A GLANCE</p>
-        <h1>{registering ? "Create your account" : "Welcome back"}</h1>
-        <p className="auth-copy">Sign in to organize your website audits and track improvements over time.</p>
+        <h1>{requestingReset ? "Reset your password" : registering ? "Create your account" : "Welcome back"}</h1>
+        <p className="auth-copy">{requestingReset ? "Enter your account email. If it exists, the backend will log a one-time reset link." : "Sign in to organize your website audits and track improvements over time."}</p>
         <form className="auth-form" onSubmit={submit}>
           <label htmlFor="email">Email address</label>
           <input id="email" type="email" autoComplete="email" required value={email} onChange={(event) => setEmail(event.target.value)} />
-          <label htmlFor="password">Password</label>
-          <input id="password" type="password" minLength={10} autoComplete={registering ? "new-password" : "current-password"} required value={password} onChange={(event) => setPassword(event.target.value)} />
+          {!requestingReset && <>
+            <label htmlFor="password">Password</label>
+            <input id="password" type="password" minLength={10} autoComplete={registering ? "new-password" : "current-password"} required value={password} onChange={(event) => setPassword(event.target.value)} />
+          </>}
           {registering && <span className="field-note">Use at least 10 characters.</span>}
+          {resetRequested && <p className="form-success" role="status">If that account exists, a reset link is available in the backend console.</p>}
           {error && <p className="form-error" role="alert">{error}</p>}
           <button className="button button-primary auth-submit" disabled={busy}>
-            {busy ? "Please wait…" : registering ? "Create account" : "Sign in"}
+            {busy ? "Please wait…" : requestingReset ? "Send reset link" : registering ? "Create account" : "Sign in"}
           </button>
         </form>
+        {!requestingReset && !registering && <p className="auth-switch">
+          <button onClick={() => { setRequestingReset(true); setResetRequested(false); setError(""); }}>Forgot password?</button>
+        </p>}
         <p className="auth-switch">
-          {registering ? "Already have an account?" : "New to SiteAudit Pro?"}{" "}
-          <button onClick={() => { setRegistering(!registering); setError(""); }}>
-            {registering ? "Sign in" : "Create account"}
+          {requestingReset ? "Remembered your password?" : registering ? "Already have an account?" : "New to SiteAudit Pro?"}{" "}
+          <button onClick={() => { setRequestingReset(false); setRegistering(requestingReset ? false : !registering); setResetRequested(false); setError(""); }}>
+            {requestingReset || registering ? "Sign in" : "Create account"}
           </button>
         </p>
       </div>
@@ -209,9 +282,19 @@ export default function Home() {
   const [projectName, setProjectName] = useState("");
   const [domain, setDomain] = useState("");
   const [saving, setSaving] = useState(false);
+  const [editingProjectId, setEditingProjectId] = useState<string | null>(null);
   const [search, setSearch] = useState("");
   const [auditDetail, setAuditDetail] = useState<Audit | null>(null);
+  const [auditHistory, setAuditHistory] = useState<AuditHistoryItem[]>([]);
   const [auditLoading, setAuditLoading] = useState(false);
+  const [billing, setBilling] = useState<BillingOverview | null>(null);
+  const [billingError, setBillingError] = useState("");
+  const [billingBusy, setBillingBusy] = useState(false);
+  const [scheduleBusyProjectId, setScheduleBusyProjectId] = useState<string | null>(null);
+  const [adminUsers, setAdminUsers] = useState<AdminUser[]>([]);
+  const [adminError, setAdminError] = useState("");
+  const [adminLoading, setAdminLoading] = useState(false);
+  const [adminBusyUserId, setAdminBusyUserId] = useState<string | null>(null);
   const [lighthouseReports, setLighthouseReports] = useState<LighthouseReport[]>([]);
   const [lighthouseProjectId, setLighthouseProjectId] = useState("");
   const [lighthouseDevice, setLighthouseDevice] = useState<"mobile" | "desktop">("mobile");
@@ -225,6 +308,25 @@ export default function Home() {
   const loadProjects = useCallback(async () => {
     const result = await request<Project[]>("/projects");
     setProjects(result);
+  }, []);
+
+  const loadBilling = useCallback(async () => {
+    const result = await request<BillingOverview>("/billing");
+    setBilling(result);
+    setBillingError("");
+  }, []);
+
+  const loadAdminUsers = useCallback(async () => {
+    setAdminLoading(true);
+    try {
+      const result = await request<AdminUser[]>("/admin/users");
+      setAdminUsers(result);
+      setAdminError("");
+    } catch (reason) {
+      setAdminError(reason instanceof Error ? reason.message : "Could not load accounts");
+    } finally {
+      setAdminLoading(false);
+    }
   }, []);
 
   const loadLighthouseHistory = useCallback(async () => {
@@ -249,6 +351,10 @@ export default function Home() {
           .catch((reason: unknown) => {
             if (active) setApiError(reason instanceof Error ? reason.message : "Could not load projects");
           });
+        loadBilling().catch((reason: unknown) => {
+          if (active) setBillingError(reason instanceof Error ? reason.message : "Could not load plan details");
+        });
+        if (currentUser.role === "ADMIN") void loadAdminUsers();
         loadLighthouseHistory().catch((reason: unknown) => {
             if (active) setLighthouseError(reason instanceof Error ? reason.message : "Could not load Lighthouse history");
         });
@@ -258,7 +364,7 @@ export default function Home() {
       })
       .finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
-  }, [loadLighthouseHistory]);
+  }, [loadAdminUsers, loadBilling, loadLighthouseHistory]);
 
   useEffect(() => {
     if (!projects.some((project) => ["QUEUED", "RUNNING"].includes(project.audits[0]?.status ?? ""))) return;
@@ -284,7 +390,11 @@ export default function Home() {
     if (!activeAuditId || !["QUEUED", "RUNNING"].includes(activeAuditStatus ?? "")) return;
     const timer = window.setInterval(() => {
       request<Audit>(`/audits/${activeAuditId}`)
-        .then(setAuditDetail)
+        .then((audit) => {
+          setAuditDetail(audit);
+          return request<AuditHistoryItem[]>(`/projects/${audit.project.id}/audits`);
+        })
+        .then(setAuditHistory)
         .catch((reason: unknown) =>
           setApiError(reason instanceof Error ? reason.message : "Could not refresh audit"),
         );
@@ -347,7 +457,9 @@ export default function Home() {
     setAuditLoading(true);
     setApiError("");
     try {
-      setAuditDetail(await request<Audit>(`/audits/${auditId}`));
+      const detail = await request<Audit>(`/audits/${auditId}`);
+      setAuditDetail(detail);
+      setAuditHistory(await request<AuditHistoryItem[]>(`/projects/${detail.project.id}/audits`));
     } catch (reason) {
       setApiError(reason instanceof Error ? reason.message : "Could not load audit");
     } finally {
@@ -373,18 +485,102 @@ export default function Home() {
     setSaving(true);
     setApiError("");
     try {
-      await request("/projects", {
-        method: "POST",
+      await request(editingProjectId ? `/projects/${editingProjectId}` : "/projects", {
+        method: editingProjectId ? "PATCH" : "POST",
         body: JSON.stringify({ name: projectName, domain }),
       });
       setProjectName("");
       setDomain("");
+      setEditingProjectId(null);
       setShowForm(false);
       await loadProjects();
     } catch (reason) {
       setApiError(reason instanceof Error ? reason.message : "Could not add website");
     } finally {
       setSaving(false);
+    }
+  }
+
+  function editProject(project: Project) {
+    setEditingProjectId(project.id);
+    setProjectName(project.name);
+    setDomain(project.domain);
+    setShowForm(true);
+  }
+
+  async function updateSchedule(project: Project, enabled: boolean, intervalMinutes = project.auditIntervalMinutes) {
+    setApiError("");
+    setScheduleBusyProjectId(project.id);
+    setProjects((current) => current.map((item) => item.id === project.id
+      ? { ...item, scheduleEnabled: enabled, auditIntervalMinutes: intervalMinutes }
+      : item));
+    try {
+      await request(`/projects/${project.id}/schedule`, {
+        method: "PATCH",
+        body: JSON.stringify({ enabled, intervalMinutes }),
+      });
+    } catch (reason) {
+      setProjects((current) => current.map((item) => item.id === project.id
+        ? { ...item, scheduleEnabled: project.scheduleEnabled, auditIntervalMinutes: project.auditIntervalMinutes }
+        : item));
+      setApiError(reason instanceof Error ? reason.message : "Could not update audit schedule");
+      setScheduleBusyProjectId(null);
+      return;
+    }
+    setScheduleBusyProjectId(null);
+    try {
+      await loadProjects();
+    } catch (reason) {
+      setApiError(reason instanceof Error ? reason.message : "Schedule saved, but project details could not refresh");
+    }
+  }
+
+  async function choosePlan(plan: Exclude<PlanName, "FREE">) {
+    setBillingBusy(true);
+    setBillingError("");
+    try {
+      const checkout = await request<{ checkoutId: string }>("/billing/checkout", {
+        method: "POST",
+        body: JSON.stringify({ plan }),
+      });
+      await request("/billing/mock/pay", {
+        method: "POST",
+        body: JSON.stringify({ checkoutId: checkout.checkoutId }),
+      });
+      await Promise.all([loadBilling(), loadProjects()]);
+    } catch (reason) {
+      setBillingError(reason instanceof Error ? reason.message : "Could not change plan");
+    } finally {
+      setBillingBusy(false);
+    }
+  }
+
+  async function cancelSubscription() {
+    setBillingBusy(true);
+    setBillingError("");
+    try {
+      await request("/billing/cancel", { method: "POST" });
+      await loadBilling();
+    } catch (reason) {
+      setBillingError(reason instanceof Error ? reason.message : "Could not cancel subscription");
+    } finally {
+      setBillingBusy(false);
+    }
+  }
+
+  async function setAccountDisabled(account: AdminUser) {
+    setAdminBusyUserId(account.id);
+    setAdminError("");
+    try {
+      await request(`/admin/users/${account.id}`, {
+        method: "PATCH",
+        body: JSON.stringify({ disabled: !account.disabled }),
+      });
+      await loadAdminUsers();
+    } catch (reason) {
+      setAdminError(reason instanceof Error ? reason.message : "Could not update account");
+    } finally {
+      setAdminBusyUserId(null);
     }
   }
 
@@ -398,11 +594,20 @@ export default function Home() {
     }
   }
 
+  function closeProjectForm() {
+    setShowForm(false);
+    setEditingProjectId(null);
+    setProjectName("");
+    setDomain("");
+  }
+
   async function signOut() {
     try {
       await request("/auth/logout", { method: "POST" });
       setUser(null);
       setProjects([]);
+      setBilling(null);
+      setAdminUsers([]);
       setLighthouseReports([]);
       setSelectedLighthouseId(null);
     } catch (reason) {
@@ -417,6 +622,7 @@ export default function Home() {
   const selectedLighthouseReport = lighthouseReports.find(
     (report) => report.id === selectedLighthouseId,
   );
+  const planOptions = billing ? Object.entries(billing.catalog) as [PlanName, PlanLimits][] : [];
 
   if (loading) {
     return <main className="loading-screen"><div className="loader" /><span>Loading your workspace</span></main>;
@@ -429,6 +635,10 @@ export default function Home() {
     loadLighthouseHistory().catch((reason: unknown) =>
       setLighthouseError(reason instanceof Error ? reason.message : "Could not load Lighthouse history"),
     );
+    loadBilling().catch((reason: unknown) =>
+      setBillingError(reason instanceof Error ? reason.message : "Could not load plan details"),
+    );
+    if (currentUser.role === "ADMIN") void loadAdminUsers();
   }} />;
 
   return (
@@ -441,13 +651,15 @@ export default function Home() {
           <a className="nav-item" href="#websites"><Icon name="globe" /> Websites <span className="nav-count">{projects.length}</span></a>
           <a className="nav-item" href="#activity"><Icon name="chart" /> Audit activity</a>
           <a className="nav-item" href="#lighthouse"><Icon name="chart" /> Lighthouse</a>
+          <a className="nav-item" href="#billing"><Icon name="settings" /> Plan &amp; billing</a>
+          {user.role === "ADMIN" && <a className="nav-item" href="#admin"><Icon name="settings" /> Admin</a>}
         </nav>
         <div className="sidebar-bottom">
           <div className="plan-card">
             <div className="plan-icon"><Icon name="chart" size={16} /></div>
-            <strong>Make your next move</strong>
-            <span>Add a website to start organizing your site health.</span>
-            <button onClick={() => setShowForm(true)}>Add a website <Icon name="arrow" size={14} /></button>
+            <strong>{billing ? `${billing.limits.name} plan` : "Plan details"}</strong>
+            <span>{billing ? `${projects.length} of ${billing.limits.maxWebsites ?? "unlimited"} websites · ${billing.limits.aiSuggestions ? "AI suggestions included" : "No AI suggestions"}` : "Loading your current plan…"}</span>
+            <button onClick={() => document.getElementById("billing")?.scrollIntoView({ behavior: "smooth" })}>Manage plan <Icon name="arrow" size={14} /></button>
           </div>
           <div className="profile">
             <div className="avatar">{user.email.slice(0, 1).toUpperCase()}</div>
@@ -488,7 +700,7 @@ export default function Home() {
             {visibleProjects.length > 0 ? (
               <div className="table-wrap">
                 <table>
-                  <thead><tr><th>WEBSITE</th><th>LAST AUDIT</th><th>AUDITS</th><th>HEALTH SCORE</th><th>ACTIONS</th></tr></thead>
+                  <thead><tr><th>WEBSITE</th><th>LAST AUDIT</th><th>AUDITS</th><th>HEALTH SCORE</th><th>SCHEDULE</th><th>ACTIONS</th></tr></thead>
                   <tbody>{visibleProjects.map((project) => {
                     const latestAudit = project.audits[0];
                     return <tr key={project.id}>
@@ -496,9 +708,16 @@ export default function Home() {
                       <td>{latestAudit ? <div className="audit-date">{new Date(latestAudit.createdAt).toLocaleDateString()}<span className={`audit-status status-${latestAudit.status.toLowerCase()}`}>{latestAudit.status.toLowerCase().replace("_", " ")}</span></div> : <span className="empty-label">Not audited yet</span>}</td>
                       <td><span className="audit-pill">{project._count.audits}</span></td>
                       <td>{latestAudit?.overallScore != null ? <span className="score-pill">{latestAudit.overallScore}</span> : <span className="empty-label">—</span>}</td>
+                      <td><div className="schedule-controls">
+                        <label className="schedule-toggle"><input type="checkbox" checked={project.scheduleEnabled} disabled={scheduleBusyProjectId === project.id} onChange={(event) => updateSchedule(project, event.target.checked)} /><span>{scheduleBusyProjectId === project.id ? "Saving…" : project.scheduleEnabled ? "On" : "Paused"}</span></label>
+                        <select aria-label={`Audit interval for ${project.name}`} value={project.auditIntervalMinutes} disabled={scheduleBusyProjectId === project.id} onChange={(event) => updateSchedule(project, project.scheduleEnabled, Number(event.target.value))}>
+                          {([15, 60, 1440] as const).filter((minutes) => minutes >= (billing?.limits.minimumIntervalMinutes ?? 1440)).map((minutes) => <option key={minutes} value={minutes}>{minutes === 1440 ? "Daily" : `Every ${minutes} min`}</option>)}
+                        </select>
+                      </div></td>
                       <td><div className="row-actions">
                         {latestAudit && <button className="text-action" onClick={() => openAudit(latestAudit.id)}>View</button>}
                         <button className="text-action primary-action" disabled={latestAudit?.status === "RUNNING" || latestAudit?.status === "QUEUED"} onClick={() => startAudit(project.id)}>{latestAudit?.status === "RUNNING" || latestAudit?.status === "QUEUED" ? "Running…" : "Run audit"}</button>
+                        <button className="text-action" onClick={() => editProject(project)}>Edit</button>
                         <button className="row-action row-action-remove" onClick={() => removeProject(project.id)} aria-label={`Remove ${project.name}`} title="Remove website and audit history"><Icon name="trash" size={16} /></button>
                       </div></td>
                     </tr>;
@@ -530,6 +749,42 @@ export default function Home() {
               })}
             </div> : <div className="activity-empty"><div className="activity-mark"><Icon name="clock" /></div><span>No activity yet</span><p>Start a homepage audit to see its real status and findings here.</p></div>}
           </section>
+          <section className="section-card billing-section" id="billing">
+            <div className="section-header">
+              <div><h2>Plan and billing</h2><p>Manage website limits, audit frequency, and AI suggestions.</p></div>
+              {billing && <span className="audit-status status-completed">{billing.limits.name} plan</span>}
+            </div>
+            {billingError && <div className="notice-error inline-notice" role="alert">{billingError}<button onClick={() => setBillingError("")} aria-label="Dismiss billing error">×</button></div>}
+            {!billing ? <div className="audit-loading"><div className="loader" /> Loading plan details</div> : <>
+              <div className="billing-current">
+                <div><strong>Current subscription</strong><span>{billing.subscriptionStatus.toLowerCase().replace("_", " ")}{billing.subscriptionEndsAt ? ` · through ${new Date(billing.subscriptionEndsAt).toLocaleDateString()}` : ""}</span></div>
+                <div className="billing-current-limits"><span>{projects.length} / {billing.limits.maxWebsites ?? "∞"} websites</span><span>{billing.limits.minimumIntervalMinutes >= 1440 ? "Daily minimum" : `${billing.limits.minimumIntervalMinutes}-minute minimum`}</span><span>{billing.limits.aiSuggestions ? "AI suggestions enabled" : "AI suggestions not included"}</span></div>
+                {billing.plan !== "FREE" && billing.subscriptionStatus !== "CANCELLED" && <button className="button button-secondary" disabled={billingBusy} onClick={cancelSubscription}>{billingBusy ? "Updating…" : "Cancel at period end"}</button>}
+              </div>
+              <p className="mock-billing-note">Assessment mode: checkout is simulated. The “Choose plan” button creates a mock payment; no card or real payment is used.</p>
+              <div className="plan-grid">
+                {planOptions.map(([tier, limits]) => <article className={`plan-option ${billing.plan === tier ? "plan-option-current" : ""}`} key={tier}>
+                  <div className="plan-option-heading"><h3>{limits.name}</h3>{billing.plan === tier && <span>Current</span>}</div>
+                  <p>{limits.maxWebsites === null ? "Unlimited websites" : `Up to ${limits.maxWebsites} website${limits.maxWebsites === 1 ? "" : "s"}`}</p>
+                  <ul><li>Scheduled audits at least every {limits.minimumIntervalMinutes >= 1440 ? "24 hours" : `${limits.minimumIntervalMinutes} minutes`}</li><li>{limits.aiSuggestions ? "AI audit suggestions" : "Structured audit reports"}</li><li>{limits.priority > 0 ? `Queue priority ${limits.priority}` : "Standard queue priority"}</li></ul>
+                  {tier === "FREE" ? <span className="plan-option-note">{billing.plan === "FREE" ? "Your account is on this plan." : "Cancel your paid plan to return to Free at period end."}</span> : <button className={billing.plan === tier ? "button button-secondary" : "button button-primary"} disabled={billingBusy || billing.plan === tier} onClick={() => choosePlan(tier)}>{billingBusy ? "Updating…" : billing.plan === tier ? "Current plan" : "Choose plan · mock pay"}</button>}
+                </article>)}
+              </div>
+            </>}
+          </section>
+          {user.role === "ADMIN" && <section className="section-card admin-section" id="admin">
+            <div className="section-header"><div><h2>Admin accounts</h2><p>Review accounts and disable access when necessary.</p></div><button className="button button-secondary" onClick={() => void loadAdminUsers()} disabled={adminLoading}>{adminLoading ? "Refreshing…" : "Refresh"}</button></div>
+            {adminError && <div className="notice-error inline-notice" role="alert">{adminError}<button onClick={() => setAdminError("")} aria-label="Dismiss admin error">×</button></div>}
+            {adminLoading && adminUsers.length === 0 ? <div className="audit-loading"><div className="loader" /> Loading accounts</div> : adminUsers.length === 0 ? <div className="admin-empty">No accounts found.</div> : <div className="table-wrap">
+              <table><thead><tr><th>ACCOUNT</th><th>ROLE</th><th>PLAN</th><th>WEBSITES</th><th>CREATED</th><th>STATUS</th><th>ACTION</th></tr></thead>
+                <tbody>{adminUsers.map((account) => <tr key={account.id}>
+                  <td>{account.email}</td><td>{account.role.toLowerCase()}</td><td>{account.plan.toLowerCase()}</td><td>{account._count.projects}</td><td>{new Date(account.createdAt).toLocaleDateString()}</td>
+                  <td><span className={`audit-status ${account.disabled ? "status-failed" : "status-completed"}`}>{account.disabled ? "disabled" : "active"}</span></td>
+                  <td><button className="text-action" disabled={account.id === user.id || adminBusyUserId === account.id} onClick={() => setAccountDisabled(account)}>{adminBusyUserId === account.id ? "Updating…" : account.disabled ? "Enable" : "Disable"}</button></td>
+                </tr>)}</tbody>
+              </table>
+            </div>}
+          </section>}
           <section className="section-card lighthouse-section" id="lighthouse">
             <div className="section-header lighthouse-header">
               <div><h2>Lighthouse analysis</h2><p>Run a real mobile or desktop performance audit and review saved reports.</p></div>
@@ -654,20 +909,20 @@ export default function Home() {
         </section>
       </main>
 
-      {showForm && <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setShowForm(false); }}>
+      {showForm && <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) closeProjectForm(); }}>
         <section className="project-modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
-          <button className="modal-close" onClick={() => setShowForm(false)} aria-label="Close dialog">×</button>
+          <button className="modal-close" onClick={closeProjectForm} aria-label="Close dialog">×</button>
           <div className="modal-icon"><Icon name="globe" size={21} /></div>
           <p className="eyebrow">PROJECT SETUP</p>
-          <h2 id="modal-title">Add a website</h2>
-          <p className="modal-copy">Save a website to your workspace. Use its public homepage URL.</p>
+          <h2 id="modal-title">{editingProjectId ? "Edit website" : "Add a website"}</h2>
+          <p className="modal-copy">{editingProjectId ? "Update the project name or public homepage URL." : "Save a website to your workspace. Use its public homepage URL."}</p>
           <form onSubmit={addProject} className="project-form">
             <label htmlFor="project-name">Project name</label>
             <input id="project-name" placeholder="e.g. Acme Store" required maxLength={80} value={projectName} onChange={(event) => setProjectName(event.target.value)} />
             <label htmlFor="project-domain">Website URL</label>
             <input id="project-domain" type="url" placeholder="https://example.com" required value={domain} onChange={(event) => setDomain(event.target.value)} />
             {apiError && <p className="form-error" role="alert">{apiError}</p>}
-            <div className="modal-actions"><button type="button" className="button button-secondary" onClick={() => setShowForm(false)}>Cancel</button><button className="button button-primary" disabled={saving}>{saving ? "Saving…" : "Save website"}</button></div>
+            <div className="modal-actions"><button type="button" className="button button-secondary" onClick={closeProjectForm}>Cancel</button><button className="button button-primary" disabled={saving}>{saving ? "Saving…" : editingProjectId ? "Save changes" : "Save website"}</button></div>
           </form>
         </section>
       </div>}
@@ -678,8 +933,15 @@ export default function Home() {
             <p className="eyebrow">HOMEPAGE AUDIT</p>
             <h2 id="audit-modal-title">{auditDetail.project.name}</h2>
             <p className="modal-copy">{auditDetail.project.domain} · {new Date(auditDetail.createdAt).toLocaleString()}</p>
-            <div className="audit-summary"><span className={`audit-status status-${auditDetail.status.toLowerCase()}`}>{auditDetail.status.toLowerCase().replace("_", " ")}</span><span>{auditDetail.pages.length} page(s)</span><span>{auditDetail.issues.length} finding(s)</span><span>Score not calculated</span></div>
+            <div className="audit-summary"><span className={`audit-status status-${auditDetail.status.toLowerCase()}`}>{auditDetail.status.toLowerCase().replace("_", " ")}</span><span>{auditDetail.pages.length} page(s)</span><span>{auditDetail.issues.length} finding(s)</span><span>Score {auditDetail.overallScore ?? "pending"}</span></div>
             {auditDetail.error && <div className="notice-error audit-error">{auditDetail.error}</div>}
+            {auditDetail.scoreBreakdown && <div className="audit-score-breakdown">{Object.entries(auditDetail.scoreBreakdown).map(([category, score]) => <div key={category}><span>{category.replace(/([A-Z])/g, " $1").trim()}</span><strong>{score}</strong></div>)}</div>}
+            <section className="audit-history">
+              <div className="lighthouse-history-heading"><strong>Run history</strong><span>{auditHistory.length} run(s)</span></div>
+              {auditHistory.length === 0 ? <p className="empty-label">No saved runs yet.</p> : auditHistory.map((run) => <button className="audit-history-row" key={run.id} onClick={() => openAudit(run.id)}>
+                <span>{new Date(run.createdAt).toLocaleString()}</span><span className={`audit-status status-${run.status.toLowerCase()}`}>{run.status.toLowerCase().replace("_", " ")}</span><span>{run.overallScore ?? "—"}</span><span>{run._count.pages} page(s) · {run._count.issues} finding(s)</span>
+              </button>)}
+            </section>
             {auditDetail.status === "COMPLETED" && <section className="performance-analysis">
               <div className="performance-analysis-heading">
                 <div><h3>AI homepage performance analysis</h3><span>Based on homepage response timing, HTML size, and detected findings. Not a Lighthouse test.</span></div>
